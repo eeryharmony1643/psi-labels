@@ -224,7 +224,7 @@ const X3 = {
   },
   jobBytes(canvas, leftDots, copies) {
     const parts = [this.frame(0x0a, Uint8Array.of(this.SPEED)), this.frame(0x09, Uint8Array.of(Number($('#x3density').value)))];
-    const feed = Math.round(15 * this.DPMM);   // a consistent 15 mm after every label, for cutting
+    const feed = Math.round(Number($('#x3gap').value || 15) * this.DPMM);   // gap after every label, for tearing: 15 mm standard, 20 mm more room
     for (let c = 0; c < copies; c++) { parts.push(...this.rasterFrames(canvas, leftDots)); parts.push(this.frame(0x02, Uint8Array.of(feed & 0xff, feed >> 8))); }
     const all = new Uint8Array(parts.reduce((a, b) => a + b.length, 0)); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
     return all;
@@ -292,12 +292,14 @@ const Link = {
   off: new Set(), timers: new Map(), opening: new Map(), WAITS: [1000, 2000, 4000, 8000, 15000],
   open(pr) {
     if (!this.opening.has(pr)) {
-      this.opening.set(pr, pr.open().finally(() => { this.opening.delete(pr); setConnected(); }));
+      Idle.released.delete(pr);
+      this.opening.set(pr, pr.open().then(() => Idle.touch(pr)).finally(() => { this.opening.delete(pr); setConnected(); }));
       setConnected();
     }
     return this.opening.get(pr);
   },
   async ensure(pr) {
+    Idle.touch(pr);
     if (pr.connected()) return;
     if (!pr.dev) throw new Error('Press Connect and choose the printer first.');
     log(`Reconnecting to ${pr.name}…`);
@@ -307,7 +309,7 @@ const Link = {
   },
   dropped(pr) {
     setConnected();
-    if (this.off.has(pr) || !pr.dev) return;
+    if (this.off.has(pr) || !pr.dev || Idle.released.has(pr)) return;
     this.retry(pr, 0);
   },
   retry(pr, n) {
@@ -325,6 +327,7 @@ const Link = {
   state(pr) {
     if (pr.connected()) return 'connected';
     if (this.opening.has(pr)) return 'reconnecting…';
+    if (pr.dev && Idle.released.has(pr)) return 'let go after 10 idle minutes, reconnects when you print';
     if (pr.dev && !this.off.has(pr)) return 'reconnects when you print';
     return 'not connected';
   },
@@ -347,6 +350,7 @@ function renderList() {
     r.innerHTML = `<input type="checkbox" ${ticked.has(p.id) ? 'checked' : ''}><div><div class="nm"></div><div class="sub"></div></div><span class="tag ${p.event}">${p.event}</span>`;
     r.querySelector('.nm').textContent = p.name;
     r.querySelector('.sub').textContent = [p.org, p.line3].filter(Boolean).join(' · ');
+    const tsx = Track.state(p); if (tsx) { const m = document.createElement('span'); m.className = 'st'; m.textContent = tsx === 'done' ? '✓ on badge' : 'printed, not on badge'; r.querySelector('.nm').appendChild(m); }
     const cb = r.querySelector('input');
     cb.onclick = (e) => { e.stopPropagation(); cb.checked ? ticked.add(p.id) : ticked.delete(p.id); updateCount(); };
     r.onclick = () => { current = p; renderList(); if (isCustom() || isBespoke()) { $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; } drawLabel(p); };
@@ -382,7 +386,7 @@ function lockUI(busy) {
   $('#printOne').disabled = busy || !on; $('#calib').disabled = busy || !on; $('#printer').disabled = busy;
   $('#printTicked').disabled = busy || !on || ticked.size === 0; $('#stop').disabled = !busy;
 }
-$('#printer').onchange = () => showPrinter();   // both printers can stay connected at once
+$('#printer').onchange = () => { showPrinter(); showPick(); };   // both printers can stay connected at once
 $('#connect').onclick = async () => {
   if (!navigator.bluetooth) { alert('Bluetooth is not available in this browser. Open this page in Google Chrome.'); return; }
   const pr = printer(); Link.off.delete(pr);
@@ -401,21 +405,21 @@ $('#printOne').onclick = async () => {
   if (!current && !isCustom() && !isBespoke()) return;
   if (isBespoke() && !bespokePerson().name) { alert('Type a name first.'); return; }
   lockUI(true);
-  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await Link.ensure(printer()); await printer().print(drawCurrent(), copies()); log('Done'); }
+  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await Link.ensure(printer()); await printer().print(drawCurrent(), copies()); log('Done'); if (!isCustom() && !isBespoke() && current) askApplied([current]); }
   catch (e) { log('Print failed: ' + e); alert(e); }
   lockUI(false);
 };
 $('#printTicked').onclick = async () => {
   const list = D.filter((p) => ticked.has(p.id));
   if (!list.length || !confirm(`Print ${list.length} label(s) on the ${printer().name}, ${copies()} copy each?`)) return;
-  stopFlag = false; lockUI(true); const off = document.createElement('canvas');
+  stopFlag = false; lockUI(true); const off = document.createElement('canvas'); const printedNow = [];
   for (let i = 0; i < list.length; i++) {
     if (stopFlag) { log('Stopped'); break; }
     const p = list[i]; current = p; drawLabel(p); renderList(); log(`(${i + 1}/${list.length}) ${p.name}`);
-    try { await Link.ensure(printer()); await printer().print(drawLabel(p, off), copies()); }
+    try { await Link.ensure(printer()); await printer().print(drawLabel(p, off), copies()); printedNow.push(p); }
     catch (e) { log('Print failed: ' + e); if (!confirm(`Printing ${p.name} failed:\n${e}\n\nCarry on with the rest?`)) break; }
   }
-  log('Batch finished'); lockUI(false);
+  log('Batch finished'); lockUI(false); if (printedNow.length) askApplied(printedNow);
 };
 $('#stop').onclick = () => { stopFlag = true; log('Stopping after this label'); };
 $('#calib').onclick = async () => {
@@ -469,3 +473,118 @@ if (window.DELEGATES_LOCKED && window.crypto && crypto.subtle) {
   if (saved) tryUnlock(saved, true);
 } else if (D.length) { $('#lockBox').hidden = true; $('#listBox').hidden = false; }
 else { $('#lockMsg').textContent = 'The list cannot be opened in this browser.'; }
+
+/* ================= badge tracker =================
+   Three lists per person: printing required, label printed but not yet on the badge, complete.
+   Kept in this browser on this device. */
+const KINDS = {
+  titular: ['#A80600', '#fff', 'TITULAR'], substitute: ['#1B1B1B', '#fff', 'SUBSTITUTE'], observer: ['#E1DDD3', '#1B1B1B', 'OBSERVER'],
+  staff: ['#F2CB12', '#1B1B1B', 'STAFF'], health: ['#1F6F5C', '#fff', 'HEALTH AND CARE'] };
+const VARIANT_WORD = { gensec: 'GENERAL SECRETARY', president: 'PRESIDENT', '1st': '1ST SUBSTITUTE', exofficio: 'EX OFFICIO' };
+const MEETING = { EB: ['EB-168', '#D00800'], WOC: ['WOC 2026', '#52457F'], STAFF: ['EB-168 + WOC', '#D00800'], HEALTH: ['3 Dec', '#1F6F5C'] };
+function chips(p) {
+  const k = KINDS[p.kind] || ['#777', '#fff', String(p.kind || '').toUpperCase()], word = VARIANT_WORD[p.variant] || k[2], m = MEETING[p.event];
+  const wrap = document.createElement('span');
+  const c = document.createElement('span'); c.className = 'chip'; c.style.background = k[0]; c.style.color = k[1]; c.textContent = word; wrap.appendChild(c);
+  if (m && p.event !== 'HEALTH') { const e = document.createElement('span'); e.className = 'mt'; e.style.background = m[1]; e.textContent = m[0]; wrap.appendChild(e); }
+  return wrap;
+}
+const badgeWord = (p) => (VARIANT_WORD[p.variant] || (KINDS[p.kind] || [, , p.kind])[2]).toLowerCase();
+const country = (p) => p.country || (p.org === 'Public Services International' ? '' : p.line3) || '';
+const Track = {
+  KEY: 'psiLabelsTrack', data: {},
+  key: (p) => `${p.event}|${p.kind}|${p.name}`,
+  load() { try { this.data = JSON.parse(localStorage.getItem(this.KEY) || '{}'); } catch (e) { this.data = {}; } },
+  save() { try { localStorage.setItem(this.KEY, JSON.stringify(this.data)); } catch (e) {} },
+  state(p) { return (this.data[this.key(p)] || {}).s || ''; },
+  set(p, s) { if (s) this.data[this.key(p)] = { s, t: Date.now() }; else delete this.data[this.key(p)]; this.save(); },
+};
+Track.load();
+function personBlock(p) {
+  const d = document.createElement('div'); d.className = 'who';
+  d.appendChild(chips(p));
+  const n = document.createElement('div'); n.className = 'nm'; n.textContent = p.name; d.appendChild(n);
+  const s = document.createElement('div'); s.className = 'sub'; s.textContent = [p.org, country(p) || (p.org === 'Public Services International' ? p.line3 : '')].filter(Boolean).join(' · '); d.appendChild(s);
+  return d;
+}
+const reminders = new Map();
+let pendingAsk = [];
+function askApplied(list) {
+  pendingAsk = list.slice(); const dlg = $('#confirmDlg');
+  $('#cTitle').textContent = list.length === 1
+    ? `Has this label gone on ${list[0].name}'s ${badgeWord(list[0])} badge?`
+    : `Have these ${list.length} labels gone on their badges?`;
+  $('#cWho').innerHTML = ''; list.forEach((p) => $('#cWho').appendChild(personBlock(p)));
+  $('#cYes').textContent = list.length === 1 ? 'Yes, it is on the badge' : 'Yes, all on their badges';
+  if (!dlg.open) dlg.showModal();
+}
+function closeAsk(state, later) {
+  for (const p of pendingAsk) {
+    Track.set(p, state); clearTimeout(reminders.get(Track.key(p)));
+    if (later) reminders.set(Track.key(p), setTimeout(() => { if (Track.state(p) === 'printed' && !$('#confirmDlg').open) askApplied([p]); }, 10 * 60 * 1000));
+  }
+  pendingAsk = []; $('#confirmDlg').close(); renderList(); renderTracker();
+}
+$('#cYes').onclick = () => closeAsk('done', false);
+$('#cNot').onclick = () => closeAsk('printed', false);
+$('#cLater').onclick = () => closeAsk('printed', true);
+$('#confirmDlg').addEventListener('cancel', (e) => { e.preventDefault(); closeAsk('printed', false); });
+function trackerRow(p, which) {
+  const r = document.createElement('div'); r.className = 'trow';
+  const left = document.createElement('div'); left.appendChild(chips(p));
+  const n = document.createElement('div'); n.className = 'nm'; n.textContent = p.name; left.appendChild(n);
+  const s = document.createElement('div'); s.className = 'sub'; s.textContent = [p.org, country(p) || (p.org === 'Public Services International' ? p.line3 : '')].filter(Boolean).join(' · '); left.appendChild(s);
+  r.appendChild(left);
+  const b = document.createElement('button');
+  if (which === 'need') { b.textContent = 'Show label'; b.onclick = () => { $('#tracker').close(); current = p; $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; renderList(); drawLabel(p); }; }
+  else if (which === 'printed') { b.className = 'primary'; b.textContent = 'Label applied'; b.onclick = () => { Track.set(p, 'done'); clearTimeout(reminders.get(Track.key(p))); renderTracker(); renderList(); }; }
+  else { b.textContent = 'Undo'; b.onclick = () => { Track.set(p, 'printed'); renderTracker(); renderList(); }; }
+  r.appendChild(b); return r;
+}
+function renderTracker() {
+  const ev = $('#tEvent').value, q = $('#tq').value.trim().toLowerCase();
+  const list = D.filter((p) => (!ev || p.event === ev) && (!q || `${p.name} ${p.org} ${p.line3} ${p.country || ''}`.toLowerCase().includes(q)));
+  const groups = { need: [], printed: [], done: [] };
+  for (const p of list) { const s = Track.state(p); groups[s === 'done' ? 'done' : s === 'printed' ? 'printed' : 'need'].push(p); }
+  const fill = (id, title, ps, which, empty) => {
+    $(`#${id} summary`).textContent = `${title} (${ps.length})`;
+    const box = $(`#${id} .tl`); box.innerHTML = '';
+    if (!ps.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = empty; box.appendChild(e); }
+    ps.forEach((p) => box.appendChild(trackerRow(p, which)));
+  };
+  fill('tNeed', 'Printing required', groups.need, 'need', 'Nobody left to print.');
+  fill('tPrinted', 'Label printed, not on the badge yet', groups.printed, 'printed', 'No labels waiting to go on a badge.');
+  fill('tDone', 'Complete', groups.done, 'done', 'No badges finished yet.');
+}
+$('#trackBtn').onclick = () => {
+  if (!D.length) { alert('Open the delegate list with the PIN first.'); return; }
+  renderTracker(); $('#tracker').showModal();
+};
+$('#tClose').onclick = () => $('#tracker').close();
+$('#tEvent').addEventListener('input', renderTracker);
+$('#tq').addEventListener('input', renderTracker);
+
+/* ================= idle countdown =================
+   A connected printer is let go after 10 minutes with no printing, so another phone or computer can use it.
+   The bar counts down; "Extend connection" gives it another 10 minutes. Printing reconnects by itself. */
+const Idle = {
+  MS: 10 * 60 * 1000, last: new Map(), released: new Set(),
+  touch(pr) { this.last.set(pr, Date.now()); this.released.delete(pr); tickIdle(); },
+  left(pr) { return this.MS - (Date.now() - (this.last.get(pr) || Date.now())); },
+};
+function tickIdle() {
+  const pr = printer(), bar = $('#idleBar');
+  for (const p of Object.values(PRINTERS)) if (p.connected() && Idle.left(p) <= 0) {
+    Idle.released.add(p); log(`${p.name}: let go after 10 idle minutes`); p.disconnect(); setConnected();
+  }
+  if (!pr.connected()) { bar.hidden = true; return; }
+  const ms = Math.max(0, Idle.left(pr)), m = Math.floor(ms / 60000), sec = Math.floor((ms % 60000) / 1000);
+  $('#idleText').textContent = `${pr.name} connected. If nothing prints, it disconnects in ${m}:${String(sec).padStart(2, '0')}.`;
+  $('#extend').textContent = `Extend connection to ${pr.name}`;
+  bar.classList.toggle('low', ms < 2 * 60 * 1000); bar.hidden = false;
+}
+$('#extend').onclick = () => { Idle.touch(printer()); log(`${printer().name}: connection extended by 10 minutes`); };
+setInterval(tickIdle, 1000);
+function showPick() { document.querySelectorAll('.ptile').forEach((t) => t.classList.toggle('on', t.dataset.p === $('#printer').value)); }
+document.querySelectorAll('.ptile').forEach((t) => { t.onclick = () => { $('#printer').value = t.dataset.p; showPrinter(); showPick(); }; });
+showPick();

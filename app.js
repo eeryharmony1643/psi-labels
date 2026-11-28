@@ -2,7 +2,7 @@
    NIIMBOT B1: niimbluelib 0.49.1 (vendored, checked against the npm package).
    ORGBRO X3: YK/YZW frames over BLE (service ff00, write ff02, notify ff01), per the open-source
    reverse engineering in a-gians/Open-Orgbro and Nr44suessauer/ThermalPrinterX3. */
-const D = (window.DELEGATES || []).map((p, i) => ({ ...p, id: i }));
+let D = (window.DELEGATES || []).map((p, i) => ({ ...p, id: i }));
 const $ = (s) => document.querySelector(s);
 const ticked = new Set();
 let current = D[0] || null, stopFlag = false;
@@ -63,27 +63,25 @@ function cardLayout(ctx, p, c, bw, bh, staffBig = false) {
   while (nl.length > 2 && fs > 52 * c) { fs -= 3 * c; nl = wrapAt(ctx, p.name, 'IX', fs, -0.5 * c, bw); }
   const nameH = nl.length * fs * 1.04;
   if (p.lead) {
-    // PSI General Secretary and President: name on one line where it fits; both roles on one line at
-    // one shared size (the size at which the longer, "PSI General Secretary", fits); a clear gap after the name;
-    // then the union and, for Britta, her union's country in the card's country style
-    // both leads' names at one shared size: the size at which the longer of the two names fits on one line
-    const leadNames = D.filter((d) => d.lead).map((d) => d.name);
+    // PSI General Secretary and President, as on their delegate cards (24.11.2026): the name; straight under it
+    // the role on one line, nearly as large as the name, at one size on both people's labels; then the union
+    // in small type where it is not PSI; no country line; the block centred in the box.
+    const leads = D.filter((d) => d.lead), leadNames = leads.length ? leads.map((d) => d.name) : [p.name];
     let ln = 84 * c; ctx.font = `${ln}px IX`; ctx.letterSpacing = `${-0.5 * c}px`;
     while (Math.max(...leadNames.map((n) => ctx.measureText(n).width)) > bw && ln > 52 * c) { ln -= 2 * c; ctx.font = `${ln}px IX`; }
     ctx.letterSpacing = '0px';
     const ln1 = wrapAt(ctx, p.name, 'IX', ln, -0.5 * c, bw), lnH = ln1.length * ln * 1.04;
-    let rs = 64 * c; ctx.font = `${rs}px IX`;
-    while (ctx.measureText('PSI General Secretary').width > bw && rs > 30 * c) { rs -= 1 * c; ctx.font = `${rs}px IX`; }
-    const roleH = rs * 1.04, gap = 34 * c;
+    const roles = [...new Set([...leads.map((d) => d.line3), p.line3].filter(Boolean))];
+    let rs = 76 * c; ctx.font = `${rs}px IX`;
+    while (Math.max(...roles.map((r) => ctx.measureText(r).width)) > bw && rs > 40 * c) { rs -= 1 * c; ctx.font = `${rs}px IX`; }
+    const roleH = rs * 1.04, gap = 14 * c;
     const showUnion = p.org && p.org !== 'Public Services International';
     const ul = showUnion ? wrapAt(ctx, p.org, 'IS', 44 * c, 0, bw).slice(0, 2) : [], unH = ul.length * 44 * c * 1.14;
-    const showCty = showUnion && p.country, ctyH = showCty ? 44 * c * 1.21 : 0;
-    const total = lnH + gap + roleH + (showUnion ? 16 * c + unH : 0) + (showCty ? 8 * c + ctyH : 0);
+    const total = lnH + gap + roleH + (showUnion ? 16 * c + unH : 0);
     let t = Math.max(0, (bh - total) / 2);
     out.push(['n', ln1, 'IX', ln, 1.04, -0.5 * c, t, '#000']); t += lnH + gap;
     out.push(['p', [p.line3], 'IX', rs, 1.04, 0, t, GREY]); t += roleH + 16 * c;
-    if (showUnion) { out.push(['u', ul, 'IS', 44 * c, 1.14, 0, t, '#000']); t += unH + 8 * c; }
-    if (showCty) out.push(['c', [p.country], 'IX', 44 * c, 1.21, 2 * c, t, GREY]);
+    if (showUnion) out.push(['u', ul, 'IS', 44 * c, 1.14, 0, t, '#000']);
     return { ok: total <= bh, out };
   }
   out.push(['n', nl, 'IX', fs, 1.04, -0.5 * c, 0, '#000']);
@@ -358,7 +356,8 @@ function renderList() {
 }
 function updateCount() {
   $('#count').textContent = `${filtered().length} shown · ${ticked.size} ticked`;
-  $('#printTicked').disabled = !printer().connected() || ticked.size === 0 || isCustom() || isBespoke();
+  const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr));
+  $('#printTicked').disabled = !on || ticked.size === 0 || isCustom() || isBespoke();
 }
 
 /* ================= controls ================= */
@@ -436,3 +435,37 @@ Promise.all(['24px IX', '24px IS', '24px IM'].map((f) => document.fonts.load(f))
   renderList(); showPrinter(); window.labelsReady = true;
 });
 window.__labels = { B1, X3, Link, drawLabel, drawCustom };   // for offline checks
+
+/* ================= the locked delegate list =================
+   The list ships encrypted (AES-256-GCM, key from the PIN by PBKDF2-SHA256, 600 000 rounds).
+   Once opened, the PIN is kept on this device only, so the list opens by itself next time. */
+const b64 = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+async function openList(pass) {
+  const L = window.DELEGATES_LOCKED;
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(L.salt), iterations: L.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(L.iv) }, key, b64(L.data));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+function showList(list) {
+  D = list.map((p, i) => ({ ...p, id: i })); current = null; ticked.clear();
+  $('#lockBox').hidden = true; $('#listBox').hidden = false;
+  renderList(); drawCurrent();
+}
+async function tryUnlock(pass, quiet) {
+  if (!pass) return false;
+  $('#lockMsg').textContent = quiet ? '' : 'Opening…';
+  try { showList(await openList(pass)); try { localStorage.setItem('psiLabelsPass', pass); } catch (e) {} return true; }
+  catch (e) { if (!quiet) $('#lockMsg').textContent = 'That PIN did not open the list.'; return false; }
+}
+if (window.DELEGATES_LOCKED && window.crypto && crypto.subtle) {
+  $('#unlock').onclick = () => tryUnlock($('#pass').value.trim());
+  $('#pass').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryUnlock($('#pass').value.trim()); });
+  $('#pass').addEventListener('input', () => { const v = $('#pass').value.replace(/\D/g, '').slice(0, 4); $('#pass').value = v; if (v.length === 4) tryUnlock(v); });
+  $('#lock').onclick = () => { try { localStorage.removeItem('psiLabelsPass'); } catch (e) {} D = []; current = null; ticked.clear(); renderList();
+    $('#listBox').hidden = true; $('#lockBox').hidden = false; $('#pass').value = ''; $('#lockMsg').textContent = '';
+    if ($('#mode').value === 'delegate') { $('#mode').value = 'custom'; $('#customBox').hidden = false; } drawCurrent(); };
+  let saved = null; try { saved = localStorage.getItem('psiLabelsPass'); } catch (e) {}
+  if (saved) tryUnlock(saved, true);
+} else if (D.length) { $('#lockBox').hidden = true; $('#listBox').hidden = false; }
+else { $('#lockMsg').textContent = 'The list cannot be opened in this browser.'; }

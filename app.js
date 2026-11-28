@@ -1,0 +1,362 @@
+/* PSI labels: one page for two Bluetooth label printers.
+   NIIMBOT B1: niimbluelib 0.49.1 (vendored, checked against the npm package).
+   ORGBRO X3: YK/YZW frames over BLE (service ff00, write ff02, notify ff01), per the open-source
+   reverse engineering in a-gians/Open-Orgbro and Nr44suessauer/ThermalPrinterX3. */
+const D = (window.DELEGATES || []).map((p, i) => ({ ...p, id: i }));
+const $ = (s) => document.querySelector(s);
+const ticked = new Set();
+let current = D[0] || null, stopFlag = false;
+const log = (t) => { const el = $('#log'); el.textContent += t + '\n'; el.scrollTop = el.scrollHeight; };
+const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+/* ================= the label: name, union, country (black only) ================= */
+function fitFont(ctx, text, family, maxW, maxPx, minPx) {
+  let s = maxPx; for (; s > minPx; s--) { ctx.font = `${s}px ${family}`; if (ctx.measureText(text).width <= maxW) break; }
+  ctx.font = `${s}px ${family}`; return s;
+}
+function wrapLines(ctx, text, maxW, maxLines) {
+  const words = text.split(/\s+/), lines = []; let line = '';
+  for (const w of words) { const t = line ? line + ' ' + w : w; if (ctx.measureText(t).width <= maxW || !line) line = t; else { lines.push(line); line = w; } }
+  if (line) lines.push(line);
+  return lines.slice(0, maxLines);
+}
+/* The label copies the delegate card's name block (make_print.py), in card pixels (1 card px = 0.0748 mm on the
+   printed card, 93.7 x 137.95 mm): text box 764 x 372; name 84 px ExtraBold, line 1.04, shrinking 3 px at a time to
+   two lines, minimum 52; union 46 px SemiBold, line 1.14, bottom 78 px above the box foot, shrinking 2 px at a time
+   until it is clear of the name (14 px) and at most two lines, minimum 30; country 50 px ExtraBold, letter-spacing 2,
+   at the foot, in the event colour; PSI staff: title 36 px (down to 26) at the foot in the event colour, union 16 px
+   above it; President and General Secretary: name, position 76 px ExtraBold in the event colour (14 px below),
+   union 44 px SemiBold (16 px below), centred in the box. On the label the card's event colour prints grey. */
+const CPX = 0.0748;
+const CARD = { boxW: 764, boxH: 372 };
+const GREY = '#ff0000';   // marker colour: the lines the card prints in the event colour
+function finish(canvas, greyMode) {
+  /* Thermal heads only make black dots, and neither printer can print grey levels (the B1's task in niimbluelib is
+     black or black/red only; the X3 protocol is 1-bit). So: black text is cut out crisply at 50 %, with no pattern on
+     its edges; the coloured lines are either an even checkerboard of dots ('grey') or solid black ('black'). */
+  const ctx = canvas.getContext('2d'), im = ctx.getImageData(0, 0, canvas.width, canvas.height), d = im.data, w = canvas.width;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], px = (i >> 2) % w, py = ((i >> 2) / w) | 0;
+    const red = r - Math.max(g, b);            // coverage of the marker colour (0..255)
+    const ink = 255 - Math.max(r, g, b);       // coverage of black (0..255)
+    let on = false;
+    if (ink >= 128) on = true;
+    else if (red >= 128) on = greyMode === 'black' ? true : ((px + py) & 1) === 0;
+    d[i] = d[i + 1] = d[i + 2] = on ? 0 : 255; d[i + 3] = 255;
+  }
+  ctx.putImageData(im, 0, 0);
+}
+function wrapAt(ctx, text, font, size, spacing, maxW) {
+  ctx.font = `${size}px ${font}`; ctx.letterSpacing = `${spacing}px`;
+  const r = wrapLines(ctx, text, maxW, 99); ctx.letterSpacing = '0px'; return r;
+}
+function textBlock(ctx, lines, font, size, lh, spacing, x, top, colour) {
+  ctx.font = `${size}px ${font}`; ctx.letterSpacing = `${spacing}px`; ctx.fillStyle = colour;
+  const m = ctx.measureText('Hg'), asc = m.fontBoundingBoxAscent, desc = m.fontBoundingBoxDescent, step = size * lh;
+  lines.forEach((l, i) => ctx.fillText(l, x, top + i * step + (step - (asc + desc)) / 2 + asc));
+  ctx.letterSpacing = '0px';
+}
+function cardLayout(ctx, p, c, bw, bh, staffBig = false) {
+  // returns the card's text blocks at scale c (label dots per card px) inside a box bw x bh (dots), and whether they fit
+  const out = [];
+  let fs = 84 * c, nl = wrapAt(ctx, p.name, 'IX', fs, -0.5 * c, bw);
+  while (nl.length > 2 && fs > 52 * c) { fs -= 3 * c; nl = wrapAt(ctx, p.name, 'IX', fs, -0.5 * c, bw); }
+  const nameH = nl.length * fs * 1.04;
+  if (p.lead) {
+    // PSI General Secretary and President: name on one line where it fits; both roles on one line at
+    // one shared size (the size at which the longer, "PSI General Secretary", fits); a clear gap after the name;
+    // then the union and, for Britta, her union's country in the card's country style
+    // both leads' names at one shared size: the size at which the longer of the two names fits on one line
+    const leadNames = D.filter((d) => d.lead).map((d) => d.name);
+    let ln = 84 * c; ctx.font = `${ln}px IX`; ctx.letterSpacing = `${-0.5 * c}px`;
+    while (Math.max(...leadNames.map((n) => ctx.measureText(n).width)) > bw && ln > 52 * c) { ln -= 2 * c; ctx.font = `${ln}px IX`; }
+    ctx.letterSpacing = '0px';
+    const ln1 = wrapAt(ctx, p.name, 'IX', ln, -0.5 * c, bw), lnH = ln1.length * ln * 1.04;
+    let rs = 64 * c; ctx.font = `${rs}px IX`;
+    while (ctx.measureText('PSI General Secretary').width > bw && rs > 30 * c) { rs -= 1 * c; ctx.font = `${rs}px IX`; }
+    const roleH = rs * 1.04, gap = 34 * c;
+    const showUnion = p.org && p.org !== 'Public Services International';
+    const ul = showUnion ? wrapAt(ctx, p.org, 'IS', 44 * c, 0, bw).slice(0, 2) : [], unH = ul.length * 44 * c * 1.14;
+    const showCty = showUnion && p.country, ctyH = showCty ? 44 * c * 1.21 : 0;
+    const total = lnH + gap + roleH + (showUnion ? 16 * c + unH : 0) + (showCty ? 8 * c + ctyH : 0);
+    let t = Math.max(0, (bh - total) / 2);
+    out.push(['n', ln1, 'IX', ln, 1.04, -0.5 * c, t, '#000']); t += lnH + gap;
+    out.push(['p', [p.line3], 'IX', rs, 1.04, 0, t, GREY]); t += roleH + 16 * c;
+    if (showUnion) { out.push(['u', ul, 'IS', 44 * c, 1.14, 0, t, '#000']); t += unH + 8 * c; }
+    if (showCty) out.push(['c', [p.country], 'IX', 44 * c, 1.21, 2 * c, t, GREY]);
+    return { ok: total <= bh, out };
+  }
+  out.push(['n', nl, 'IX', fs, 1.04, -0.5 * c, 0, '#000']);
+  const isPSI = p.org === 'Public Services International';
+  let orgBottom = 78 * c;
+  if (p.line3) {
+    if (isPSI) {
+      let ft = (staffBig ? 48 : 36) * c, tl = wrapAt(ctx, p.line3, 'IS', ft, 0, bw);   // X3: PSI staff titles larger
+      while (tl.length > 2 && ft > 26 * c) { ft -= 2 * c; tl = wrapAt(ctx, p.line3, 'IS', ft, 0, bw); }
+      const th = tl.length * ft * 1.15; out.push(['t', tl, 'IS', ft, 1.15, 0, bh - th, GREY]); orgBottom = th + 16 * c;
+    } else {
+      const ch = 50 * c * 1.21; out.push(['c', wrapAt(ctx, p.line3, 'IX', 50 * c, 2 * c, bw).slice(0, 1), 'IX', 50 * c, 1.21, 2 * c, bh - ch, GREY]);
+    }
+  }
+  const of = isPSI ? 'IX' : 'IS';   // PSI staff: Public Services International in bold
+  let os = (isPSI && staffBig ? 52 : 46) * c, ol = wrapAt(ctx, p.org, of, os, 0, bw);
+  const orgTop = () => bh - orgBottom - ol.length * os * 1.14;
+  while ((orgTop() < nameH + 14 * c || ol.length > 2) && os > 30 * c) { os -= 2 * c; ol = wrapAt(ctx, p.org, of, os, 0, bw); }
+  out.push(['o', ol, of, os, 1.14, 0, orgTop(), '#000']);
+  return { ok: orgTop() >= nameH + 6 * c && ol.length <= 3 && nl.length <= 2, out };
+}
+function drawLabel(p, canvas = $('#label')) {
+  const g = printer().geometry(); const W = g.w, H = g.h, k = g.dpmm;
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+  if (g.cutBox) { ctx.strokeStyle = '#000'; ctx.lineWidth = g.cutBox; ctx.strokeRect(g.cutBox / 2, g.cutBox / 2, W - g.cutBox, H - g.cutBox); }
+  if (!p) { finish(canvas, printer().greyMode()); return canvas; }
+  const px = Math.round(g.padX * k), py = Math.round(g.padY * k);
+  const c0 = k * CPX;                                   // true size: label dots per card pixel
+  const bwMax = W - 2 * px, bh = H - 2 * py;
+  // keep the card's own size and line breaks where the label allows; otherwise scale the whole block down evenly
+  let c = c0, lay = null;
+  for (let i = 0; i < 40; i++) {
+    const bw = Math.min(bwMax, CARD.boxW * c);
+    lay = cardLayout(ctx, p, c, bw, bh, !!g.staffBig);
+    if (lay.ok) break;
+    c *= 0.97;
+  }
+  for (const [, lines, font, size, lh, sp, top, colour] of lay.out) textBlock(ctx, lines, font, size, lh, sp, px, py + top, colour);
+  finish(canvas, printer().greyMode());
+  return canvas;
+}
+
+function drawCustom(canvas = $('#label')) {
+  // your own text at the same label size: first line large and bold (optional), the rest regular; shrinks to fit
+  const g = printer().geometry(); const W = g.w, H = g.h, k = g.dpmm, M = Math.round(2 * k);
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.fillStyle = '#000';
+  if (g.cutBox) { ctx.strokeStyle = '#000'; ctx.lineWidth = g.cutBox; ctx.strokeRect(g.cutBox / 2, g.cutBox / 2, W - g.cutBox, H - g.cutBox); }
+  const lines = $('#customText').value.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return canvas;
+  const bold = $('#customBold').checked, centre = $('#customAlign').value === 'center', M2 = Math.round((g.padX || 2) * k), inner = W - 2 * M2;
+  const scale = Number($('#customScale').value) / 100;   // 100 % = the card's name size (6.3 mm) and 4.1 mm for other lines
+  let big = Math.round(6.3 * k * scale), small = Math.round(4.1 * k * scale);
+  const fam = (i) => (i === 0 && bold ? 'IX' : 'IS'), size = (i) => (i === 0 && bold ? big : small);
+  // shrink both line sizes together, keeping their ratio, until every line fits the width and the block fits the height
+  for (let guard = 0; guard < 200; guard++) {
+    let h = 0, tooWide = false;
+    lines.forEach((l, i) => { ctx.font = `${size(i)}px ${fam(i)}`; if (ctx.measureText(l).width > inner) tooWide = true; h += size(i) * 1.18; });
+    if (!tooWide && h <= H - 2 * M) break;
+    big = Math.max(6, big * 0.97); small = Math.max(6, small * 0.97);
+    if (big <= 6 && small <= 6) break;
+  }
+  let total = lines.reduce((a, l, i) => a + size(i) * 1.18, 0), y = Math.max(M, (H - total) / 2);
+  lines.forEach((l, i) => {
+    ctx.font = `${size(i)}px ${fam(i)}`; y += size(i);
+    const w = ctx.measureText(l).width; ctx.fillText(l, centre ? (W - w) / 2 : M2, y); y += size(i) * 0.18;
+  });
+  finish(canvas, 'black');
+  return canvas;
+}
+const isCustom = () => $('#mode').value === 'custom';
+const isBespoke = () => $('#mode').value === 'bespoke';
+function bespokePerson() {
+  // a delegate typed in by staff: the same layout, sizes, blacks and greys as a delegate label
+  return { name: $('#bName').value.trim(), org: $('#bUnion').value.trim(), line3: $('#bCountry').value.trim().toUpperCase(), lead: false };
+}
+const drawCurrent = (canvas) => (isCustom() ? drawCustom(canvas) : isBespoke() ? drawLabel(bespokePerson(), canvas) : drawLabel(current, canvas));
+
+/* ================= NIIMBOT B1 ================= */
+const B1 = {
+  name: 'NIIMBOT B1', client: null,
+  howto: 'Switch the B1 on, press Connect and pick the printer from Chrome’s list.',
+  geometry() { const [w, h] = $('#size').value.split('x').map(Number); return { w: w * 8, h: h * 8, dpmm: 8, padX: 2, padY: 2, cutBox: 0 }; },
+  connected() { return !!this.client; },
+  greyMode() { return $('#b1grey').value; },
+  async connect() {
+    const NB = window.niimbluelib;
+    this.client = NB.instantiateClient('bluetooth');
+    this.client.on('connect', () => { const t = this.client.getPrintTaskType(); log('Connected' + (t ? `, print task ${t}` : '')); setConnected(true, t || 'B1'); });
+    this.client.on('disconnect', () => { log('Disconnected'); this.client = null; setConnected(false); });
+    this.client.on('printprogress', (e) => log(`  page ${e.page}/${e.pagesTotal}: print ${e.pagePrintProgress}%, feed ${e.pageFeedProgress}%`));
+    await this.client.connect();
+  },
+  disconnect() { if (this.client) this.client.disconnect(); this.client = null; },
+  async print(canvas, copies) {
+    const NB = window.niimbluelib, pageColor = NB.PageColorType ? NB.PageColorType.SingleColor : 0;
+    const encoded = NB.ImageEncoder.encodeCanvas(canvas, pageColor, $('#dir').value);
+    const task = this.client.protocol.newPrintTask(this.client.getPrintTaskType() || 'B1',
+      { totalPages: copies, statusPollIntervalMs: 100, statusTimeoutMs: 8000, pageColor, density: Number($('#b1density').value) });
+    try { await task.printInit(); await task.printPage(encoded, copies); await task.waitForPageFinished(); await task.waitForFinished(); }
+    finally { await task.printEnd(); }
+  },
+};
+
+/* ================= ORGBRO X3 ================= */
+const X3 = {
+  name: 'ORGBRO X3', dev: null, wr: null, seq: 0, lastReply: null,
+  DOTS: 864, BPR: 108, ROWS: 4, DPMM: 300 / 25.4, CHUNK: 180, SPEED: 0x78,
+  howto: 'Close the Snap & Tag app first, switch the X3 on, press Connect and pick “X3” from Chrome’s list. Print the calibration ruler once to set the left margin and print width for your 80 mm roll.',
+  geometry() { return { w: Math.round(Number($('#width').value) * this.DPMM), h: Math.round(Number($('#height').value) * this.DPMM), dpmm: this.DPMM, padX: 4, padY: 3.5, staffBig: true, cutBox: $('#cutbox').checked ? 2 : 0 }; },   // 2-dot (0.17 mm) cutting line, text kept 4 mm / 3.5 mm inside it
+  connected() { return !!this.wr; },
+  greyMode() { return $('#x3grey').value; },
+  frame(cmd, payload = new Uint8Array(0)) {
+    this.seq = (this.seq + 1) & 0x3f;
+    const f = new Uint8Array(10 + payload.length);
+    f.set([0x64, cmd, this.seq, payload.length & 0xff, payload.length >> 8], 0); f.set(payload, 5); f.set([0, 0, 0, 0, 0x9b], 5 + payload.length);
+    return f;
+  },
+  rasterFrames(canvas, leftDots) {
+    const w = canvas.width, h0 = canvas.height, h = Math.ceil(h0 / this.ROWS) * this.ROWS;
+    const px = canvas.getContext('2d').getImageData(0, 0, w, h0).data, bits = new Uint8Array(this.BPR * h);
+    for (let y = 0; y < h0; y++) for (let x = 0; x < w; x++) {
+      const X = x + leftDots; if (X < 0 || X >= this.DOTS) continue;
+      const i = (y * w + x) * 4, lum = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+      if (lum < 128 && px[i + 3] > 127) bits[y * this.BPR + (X >> 3)] |= 0x80 >> (X & 7);
+    }
+    const out = []; for (let o = 0; o < bits.length; o += this.BPR * this.ROWS) out.push(this.frame(0x00, bits.subarray(o, o + this.BPR * this.ROWS)));
+    return out;
+  },
+  jobBytes(canvas, leftDots, copies) {
+    const parts = [this.frame(0x0a, Uint8Array.of(this.SPEED)), this.frame(0x09, Uint8Array.of(Number($('#x3density').value)))];
+    const feed = Math.round(15 * this.DPMM);   // a consistent 15 mm after every label, for cutting
+    for (let c = 0; c < copies; c++) { parts.push(...this.rasterFrames(canvas, leftDots)); parts.push(this.frame(0x02, Uint8Array.of(feed & 0xff, feed >> 8))); }
+    const all = new Uint8Array(parts.reduce((a, b) => a + b.length, 0)); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+    return all;
+  },
+  async send(bytes) {
+    for (let o = 0; o < bytes.length; o += this.CHUNK) {
+      const part = bytes.subarray(o, o + this.CHUNK);
+      if (this.wr.writeValueWithResponse) await this.wr.writeValueWithResponse(part); else await this.wr.writeValue(part);
+    }
+  },
+  async connect() {
+    let known = [];
+    try { if (navigator.bluetooth.getDevices) known = (await navigator.bluetooth.getDevices()).filter((d) => /^X3/i.test(d.name || '')); } catch (e) { /* not supported */ }
+    this.dev = known[0] || await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [0xff00] });
+    this.dev.addEventListener('gattserverdisconnected', () => { this.wr = null; log('Disconnected'); setConnected(false); });
+    const svc = await (await this.dev.gatt.connect()).getPrimaryService(0xff00);
+    this.wr = await svc.getCharacteristic(0xff02);
+    const nt = await svc.getCharacteristic(0xff01);
+    nt.addEventListener('characteristicvaluechanged', (e) => { this.lastReply = new Uint8Array(e.target.value.buffer); log('<< ' + hex(this.lastReply)); });
+    await nt.startNotifications();
+    this.seq = 0;
+    await this.send(this.frame(0x80, Uint8Array.of(0x01)));   // token / init
+    await this.send(this.frame(0x11));                         // firmware query
+    log('Connected to ' + (this.dev.name || 'X3')); setConnected(true, this.dev.name || 'X3');
+  },
+  disconnect() { if (this.dev && this.dev.gatt.connected) this.dev.gatt.disconnect(); this.wr = null; },
+  async print(canvas, copies, leftDots = Math.round(Number($('#left').value) * this.DPMM)) {
+    const bytes = this.jobBytes(canvas, leftDots, copies);
+    log(`Sending ${bytes.length} bytes`); await this.send(bytes);
+    this.lastReply = null; await this.send(this.frame(0x10));      // status query behind the job
+    const t0 = Date.now(), wait = Math.max(4000, bytes.length / 4);
+    while (!this.lastReply && Date.now() - t0 < wait) await new Promise((r) => setTimeout(r, 100));
+    log(this.lastReply ? 'Printer confirmed the job' : 'No reply from the printer (it may still be printing)');
+  },
+  rulerCanvas() {
+    // full head width: a tick every mm, longer every 5 mm, numbered every 10 mm from the head's left edge
+    const c = document.createElement('canvas'); c.width = this.DOTS; c.height = Math.round(14 * this.DPMM);
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.fillStyle = '#000';
+    x.font = `${Math.round(3.2 * this.DPMM)}px IX`;
+    for (let mm = 0; mm * this.DPMM < this.DOTS; mm++) {
+      const px = Math.round(mm * this.DPMM), len = mm % 10 === 0 ? 7 : mm % 5 === 0 ? 5 : 3;
+      x.fillRect(px, 0, 2, Math.round(len * this.DPMM));
+      if (mm % 10 === 0) x.fillText(String(mm), px + 4, Math.round(11 * this.DPMM));
+    }
+    return c;
+  },
+};
+
+const PRINTERS = { b1: B1, x3: X3 };
+const printer = () => PRINTERS[$('#printer').value];
+
+/* ================= list ================= */
+function filtered() {
+  const q = $('#q').value.trim().toLowerCase(), ev = $('#fEvent').value, k = $('#fKind').value;
+  return D.filter((p) => (!ev || p.event === ev) && (!k || p.kind === k) && (!q || `${p.name} ${p.org} ${p.line3}`.toLowerCase().includes(q)));
+}
+function renderList() {
+  $('#list').innerHTML = '';
+  for (const p of filtered()) {
+    const r = document.createElement('div');
+    r.className = 'row' + (current && current.id === p.id ? ' sel' : '');
+    r.innerHTML = `<input type="checkbox" ${ticked.has(p.id) ? 'checked' : ''}><div><div class="nm"></div><div class="sub"></div></div><span class="tag ${p.event}">${p.event}</span>`;
+    r.querySelector('.nm').textContent = p.name;
+    r.querySelector('.sub').textContent = [p.org, p.line3].filter(Boolean).join(' · ');
+    const cb = r.querySelector('input');
+    cb.onclick = (e) => { e.stopPropagation(); cb.checked ? ticked.add(p.id) : ticked.delete(p.id); updateCount(); };
+    r.onclick = () => { current = p; renderList(); if (isCustom() || isBespoke()) { $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; } drawLabel(p); };
+    $('#list').appendChild(r);
+  }
+  updateCount();
+}
+function updateCount() {
+  $('#count').textContent = `${filtered().length} shown · ${ticked.size} ticked`;
+  $('#printTicked').disabled = !printer().connected() || ticked.size === 0 || isCustom() || isBespoke();
+}
+
+/* ================= controls ================= */
+function showPrinter() {
+  const k = $('#printer').value;
+  document.querySelectorAll('.b1').forEach((el) => { el.hidden = k !== 'b1'; });
+  document.querySelectorAll('.x3').forEach((el) => { el.hidden = k !== 'x3'; });
+  $('#howto').textContent = 'Uses Bluetooth in Google Chrome. ' + printer().howto;
+  setConnected();
+  drawCurrent();
+}
+function setConnected() {
+  // the status line always shows both printers; the buttons follow the printer chosen in the box
+  $('#status').textContent = Object.values(PRINTERS).map((pr) => `${pr.name}: ${pr.connected() ? 'connected' : 'not connected'}`).join(' · ');
+  const on = printer().connected();
+  $('#connect').disabled = on; $('#disconnect').disabled = !on;
+  $('#printOne').disabled = !on; $('#calib').disabled = !on; updateCount();
+}
+function lockUI(busy) {
+  const on = printer().connected();
+  $('#printOne').disabled = busy || !on; $('#calib').disabled = busy || !on; $('#printer').disabled = busy;
+  $('#printTicked').disabled = busy || !on || ticked.size === 0; $('#stop').disabled = !busy;
+}
+$('#printer').onchange = () => showPrinter();   // both printers can stay connected at once
+$('#connect').onclick = async () => {
+  if (!navigator.bluetooth) { alert('Bluetooth is not available in this browser. Open this page in Google Chrome.'); return; }
+  try { await printer().connect(); } catch (e) { log('Connect failed: ' + e); alert(e); }
+};
+$('#disconnect').onclick = () => { printer().disconnect(); setConnected(false); };
+const copies = () => Math.max(1, Number($('#qty').value) || 1);
+$('#printOne').onclick = async () => {
+  if (!current && !isCustom() && !isBespoke()) return;
+  if (isBespoke() && !bespokePerson().name) { alert('Type a name first.'); return; }
+  lockUI(true);
+  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await printer().print(drawCurrent(), copies()); log('Done'); }
+  catch (e) { log('Print failed: ' + e); alert(e); }
+  lockUI(false);
+};
+$('#printTicked').onclick = async () => {
+  const list = D.filter((p) => ticked.has(p.id));
+  if (!list.length || !confirm(`Print ${list.length} label(s) on the ${printer().name}, ${copies()} copy each?`)) return;
+  stopFlag = false; lockUI(true); const off = document.createElement('canvas');
+  for (let i = 0; i < list.length; i++) {
+    if (stopFlag) { log('Stopped'); break; }
+    const p = list[i]; current = p; drawLabel(p); renderList(); log(`(${i + 1}/${list.length}) ${p.name}`);
+    try { await printer().print(drawLabel(p, off), copies()); }
+    catch (e) { log('Print failed: ' + e); if (!confirm(`Printing ${p.name} failed:\n${e}\n\nCarry on with the rest?`)) break; }
+  }
+  log('Batch finished'); lockUI(false);
+};
+$('#stop').onclick = () => { stopFlag = true; log('Stopping after this label'); };
+$('#calib').onclick = async () => {
+  lockUI(true);
+  try { log('Printing calibration ruler (0 = left edge of the print head)'); await X3.print(X3.rulerCanvas(), 1, 0); }
+  catch (e) { log('Print failed: ' + e); alert(e); }
+  lockUI(false);
+};
+for (const id of ['#q', '#fEvent', '#fKind']) $(id).addEventListener('input', renderList);
+for (const id of ['#size', '#height', '#width', '#b1grey', '#x3grey', '#customText', '#customBold', '#customAlign', '#customScale', '#cutbox']) $(id).addEventListener('input', () => drawCurrent());
+$('#customScale').addEventListener('input', () => { $('#customScaleOut').textContent = $('#customScale').value + ' %'; });
+$('#mode').addEventListener('input', () => { $('#customBox').hidden = !isCustom(); $('#bespokeBox').hidden = !isBespoke(); drawCurrent(); updateCount(); });
+for (const id of ['#bName', '#bUnion', '#bCountry']) $(id).addEventListener('input', () => drawCurrent());
+$('#selAll').onclick = () => { filtered().forEach((p) => ticked.add(p.id)); renderList(); };
+$('#selNone').onclick = () => { ticked.clear(); renderList(); };
+Promise.all(['24px IX', '24px IS', '24px IM'].map((f) => document.fonts.load(f))).then(() => document.fonts.ready).then(() => {
+  renderList(); showPrinter(); window.labelsReady = true;
+});
+window.__labels = { B1, X3, drawLabel, drawCustom };   // for offline checks

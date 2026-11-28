@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PSI Labels</title>
+<style>
+@font-face{font-family:IX;src:url("fonts/Inter_24pt-ExtraBold.ttf")}
+@font-face{font-family:IS;src:url("fonts/Inter_24pt-SemiBold.ttf")}
+@font-face{font-family:IM;src:url("fonts/Inter_24pt-Medium.ttf")}
+:root{--red:#D00800;--pur:#52457F;--grey:#E3DFD6;--ink:#1b1b1b}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:15px/1.4 IM,Arial,sans-serif;color:var(--ink);background:var(--grey)}
+header{background:var(--red);color:#fff;padding:14px 20px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header h1{font:22px IX;margin:0;flex:1;min-width:240px}
+header select{font:14px IS}
+button{font:14px IS;border:0;padding:9px 16px;cursor:pointer;background:#fff;color:var(--ink)}
+button.primary{background:var(--ink);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+#status{font:13px IS;padding:4px 10px;background:rgba(0,0,0,.25)}
+main{display:grid;grid-template-columns:minmax(0,760px);justify-content:center;gap:18px;padding:18px 20px}
+@media (max-width:820px){main{grid-template-columns:1fr}}
+.panel{background:#fff;padding:14px}
+.panel h2{font:15px IX;margin:0 0 10px;text-transform:uppercase;letter-spacing:.03em}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+input,select{font:14px IM;padding:7px 8px;border:1px solid #bbb;background:#fff}
+input[type=search]{flex:1;min-width:160px}
+input[type=number]{width:90px}
+#list{max-height:62vh;overflow:auto;border-top:1px solid #ddd}
+.row{display:grid;grid-template-columns:22px 1fr auto;gap:8px;align-items:center;padding:7px 4px;border-bottom:1px solid #eee;cursor:pointer}
+.row:hover{background:#f5f3ee}.row.sel{background:#fbe9e8}
+.row .nm{font:14px IS}.row .sub{font-size:12px;color:#555}
+.tag{font:11px IX;color:#fff;padding:2px 6px;white-space:nowrap}
+.tag.EB{background:var(--red)}.tag.WOC{background:var(--pur)}.tag.STAFF{background:var(--ink)}
+.prev{background:var(--grey);padding:16px;display:flex;justify-content:center}
+canvas#label{background:#fff;box-shadow:0 0 0 1px #aaa;max-width:100%;max-height:300px}
+.grid{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;align-items:center;margin-top:12px}
+.grid [hidden]{display:none}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+#log{font:12px/1.4 ui-monospace,Menlo,monospace;background:#111;color:#ddd;height:120px;overflow:auto;padding:8px;margin-top:12px;white-space:pre-wrap}
+.note{font-size:12px;color:#555;margin-top:8px}
+</style>
+</head>
+<body>
+<header>
+  <h1>PSI labels</h1>
+  <select id="printer" aria-label="Printer">
+    <option value="b1">NIIMBOT B1</option>
+    <option value="x3">ORGBRO X3 (80 mm)</option>
+  </select>
+  <span id="status">Printer: not connected</span>
+  <button id="connect">Connect</button>
+  <button id="disconnect" disabled>Disconnect</button>
+</header>
+<main>
+  <section class="panel" hidden>
+    <h2>Delegates</h2>
+    <div class="filters">
+      <input type="search" id="q" placeholder="Search name, union or country">
+      <select id="fEvent"><option value="">All meetings</option><option>EB</option><option>WOC</option><option>STAFF</option></select>
+      <select id="fKind"><option value="">All types</option><option value="titular">Titular</option><option value="substitute">Substitute</option><option value="observer">Observer</option><option value="staff">Staff</option></select>
+    </div>
+    <div class="filters">
+      <button id="selAll">Tick all shown</button><button id="selNone">Clear ticks</button>
+      <span id="count" class="note"></span>
+    </div>
+    <div id="list"></div>
+  </section>
+  <section class="panel">
+    <h2>Label</h2>
+    <div class="filters">
+      <select id="mode" aria-label="What to print"><option value="custom" selected>Your own text</option><option value="bespoke">Delegate badge (type name, union, country)</option></select>
+    </div>
+    <div id="bespokeBox" hidden class="grid" style="margin:0 0 10px">
+      <label for="bName">Name</label><input id="bName" type="text" placeholder="First name Last name">
+      <label for="bUnion">Union (full name)</label><input id="bUnion" type="text" placeholder="Full name of the union">
+      <label for="bCountry">Country</label><input id="bCountry" type="text" placeholder="Country">
+    </div>
+    <div id="customBox">
+      <textarea id="customText" rows="4" style="width:100%;font:15px IM;padding:8px;border:1px solid #bbb" placeholder="Type the label text. One line per line on the label.">PSI Information Desk
+Executive Board EB-168</textarea>
+      <div class="filters" style="margin-top:8px">
+        <label><input type="checkbox" id="customBold" checked> First line large and bold</label>
+        <select id="customAlign" aria-label="Alignment"><option value="left" selected>Left</option><option value="center">Centred</option></select>
+        <label>Text size <input type="range" id="customScale" min="40" max="250" step="5" value="100" style="vertical-align:middle"> <span id="customScaleOut">100 %</span></label>
+      </div>
+    </div>
+    <div class="prev"><canvas id="label"></canvas></div>
+    <div class="grid">
+      <!-- NIIMBOT B1 settings -->
+      <label class="b1" for="size">Label size</label>
+      <select class="b1" id="size">
+        <option value="50x30" selected>50 × 30 mm</option>
+        <option value="40x30">40 × 30 mm</option>
+        <option value="50x40">50 × 40 mm</option>
+        <option value="50x25">50 × 25 mm</option>
+        <option value="40x20">40 × 20 mm</option>
+      </select>
+      <label class="b1" for="dir">Print direction</label>
+      <select class="b1" id="dir"><option value="top" selected>top</option><option value="left">left</option></select>
+      <label class="b1" for="b1grey">Coloured lines (country, titles)</label>
+      <select class="b1" id="b1grey"><option value="black" selected>solid black</option><option value="grey">grey dots</option></select>
+      <label class="b1" for="b1density">Darkness</label>
+      <select class="b1" id="b1density"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select>
+      <!-- ORGBRO X3 settings -->
+      <label class="x3" for="height">Label height (mm)</label>
+      <input class="x3" id="height" type="number" min="15" max="150" value="34">
+      <label class="x3" for="left">Left margin (mm)</label>
+      <input class="x3" id="left" type="number" min="0" max="40" step="0.5" value="0.5">
+      <label class="x3" for="width">Print width (mm)</label>
+      <input class="x3" id="width" type="number" min="20" max="73" step="0.5" value="72">
+      <label class="x3" for="cutbox">Cutting line round the label</label>
+      <label class="x3"><input type="checkbox" id="cutbox" checked> thin box (0.17 mm) to cut along</label>
+      <label class="x3" for="x3grey">Coloured lines (country, titles)</label>
+      <select class="x3" id="x3grey"><option value="grey" selected>grey dots</option><option value="black">solid black</option></select>
+      <label class="x3" for="x3density">Darkness</label>
+      <select class="x3" id="x3density"><option value="10">lighter</option><option value="12" selected>normal</option><option value="14">darker</option><option value="15">darkest</option></select>
+      <span class="x3">Gap after each label, for cutting</span>
+      <span class="x3" id="feed">15 mm</span>
+      <!-- both -->
+      <label for="qty">Copies each</label>
+      <input id="qty" type="number" min="1" max="20" value="1">
+    </div>
+    <div class="actions">
+      <button class="primary" id="printOne" disabled>Print this label</button>
+      <button class="primary" id="printTicked" disabled hidden>Print ticked labels</button>
+      <button id="stop" disabled>Stop after current label</button>
+      <button class="x3" id="calib" disabled>Print calibration ruler</button>
+    </div>
+    <div class="note" id="howto"></div>
+    <div id="log"></div>
+  </section>
+</main>
+<script src="niimbluelib-0.49.1.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

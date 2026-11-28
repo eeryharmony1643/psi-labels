@@ -169,17 +169,26 @@ const B1 = {
   name: 'NIIMBOT B1', client: null,
   howto: 'Switch the B1 on, press Connect and pick the printer from Chrome’s list.',
   geometry() { const [w, h] = $('#size').value.split('x').map(Number); return { w: w * 8, h: h * 8, dpmm: 8, padX: 2, padY: 2, cutBox: 0 }; },
-  connected() { return !!this.client; },
+  dev: null, SERVICE: 'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  connected() { return !!this.client && this.client.isConnected(); },
   greyMode() { return $('#b1grey').value; },
-  async connect() {
-    const NB = window.niimbluelib;
-    this.client = NB.instantiateClient('bluetooth');
-    this.client.on('connect', () => { const t = this.client.getPrintTaskType(); log('Connected' + (t ? `, print task ${t}` : '')); setConnected(true, t || 'B1'); });
-    this.client.on('disconnect', () => { log('Disconnected'); this.client = null; setConnected(false); });
-    this.client.on('printprogress', (e) => log(`  page ${e.page}/${e.pagesTotal}: print ${e.pagePrintProgress}%, feed ${e.pageFeedProgress}%`));
-    await this.client.connect();
+  async pick(fresh) {
+    // the printer chosen once from the browser's list is kept for as long as the page stays open
+    if (this.dev && !fresh) return this.dev;
+    if (!fresh) { const k = await knownDevices(/^B1/i); if (k) return (this.dev = k); }
+    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'B1' }, { namePrefix: 'B' }, { services: [this.SERVICE] }], optionalServices: [this.SERVICE] });
+    return this.dev;
   },
-  disconnect() { if (this.client) this.client.disconnect(); this.client = null; },
+  async open() {
+    if (!this.client) {
+      this.client = window.niimbluelib.instantiateClient('bluetooth');
+      this.client.on('connect', () => { const t = this.client.getPrintTaskType(); log('Connected to ' + (this.dev.name || 'B1') + (t ? `, print task ${t}` : '')); setConnected(); });
+      this.client.on('disconnect', () => { log(this.name + ': connection dropped'); Link.dropped(this); });
+      this.client.on('printprogress', (e) => log(`  page ${e.page}/${e.pagesTotal}: print ${e.pagePrintProgress}%, feed ${e.pageFeedProgress}%`));
+    }
+    await this.client.connect({ authorizedDevice: this.dev });
+  },
+  disconnect() { if (this.client) this.client.disconnect(); },
   async print(canvas, copies) {
     const NB = window.niimbluelib, pageColor = NB.PageColorType ? NB.PageColorType.SingleColor : 0;
     const encoded = NB.ImageEncoder.encodeCanvas(canvas, pageColor, $('#dir').value);
@@ -196,7 +205,7 @@ const X3 = {
   DOTS: 864, BPR: 108, ROWS: 4, DPMM: 300 / 25.4, CHUNK: 180, SPEED: 0x78,
   howto: 'Close the Snap & Tag app first, switch the X3 on, press Connect and pick “X3” from Chrome’s list. Print the calibration ruler once to set the left margin and print width for your 80 mm roll.',
   geometry() { return { w: Math.round(Number($('#width').value) * this.DPMM), h: Math.round(Number($('#height').value) * this.DPMM), dpmm: this.DPMM, padX: 4, padY: 3.5, staffBig: true, cutBox: $('#cutbox').checked ? 2 : 0 }; },   // 2-dot (0.17 mm) cutting line, text kept 4 mm / 3.5 mm inside it
-  connected() { return !!this.wr; },
+  connected() { return !!this.wr && !!this.dev && this.dev.gatt.connected; },
   greyMode() { return $('#x3grey').value; },
   frame(cmd, payload = new Uint8Array(0)) {
     this.seq = (this.seq + 1) & 0x3f;
@@ -228,11 +237,14 @@ const X3 = {
       if (this.wr.writeValueWithResponse) await this.wr.writeValueWithResponse(part); else await this.wr.writeValue(part);
     }
   },
-  async connect() {
-    let known = [];
-    try { if (navigator.bluetooth.getDevices) known = (await navigator.bluetooth.getDevices()).filter((d) => /^X3/i.test(d.name || '')); } catch (e) { /* not supported */ }
-    this.dev = known[0] || await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [0xff00] });
-    this.dev.addEventListener('gattserverdisconnected', () => { this.wr = null; log('Disconnected'); setConnected(false); });
+  async pick(fresh) {
+    if (this.dev && !fresh) return this.dev;
+    const k = fresh ? null : await knownDevices(/^X3/i);
+    const dev = k || await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [0xff00] });
+    if (dev !== this.dev) dev.addEventListener('gattserverdisconnected', () => { if (dev !== this.dev) return; this.wr = null; log(this.name + ': connection dropped'); Link.dropped(this); });
+    return (this.dev = dev);
+  },
+  async open() {
     const svc = await (await this.dev.gatt.connect()).getPrimaryService(0xff00);
     this.wr = await svc.getCharacteristic(0xff02);
     const nt = await svc.getCharacteristic(0xff01);
@@ -241,7 +253,7 @@ const X3 = {
     this.seq = 0;
     await this.send(this.frame(0x80, Uint8Array.of(0x01)));   // token / init
     await this.send(this.frame(0x11));                         // firmware query
-    log('Connected to ' + (this.dev.name || 'X3')); setConnected(true, this.dev.name || 'X3');
+    log('Connected to ' + (this.dev.name || 'X3')); setConnected();
   },
   disconnect() { if (this.dev && this.dev.gatt.connected) this.dev.gatt.disconnect(); this.wr = null; },
   async print(canvas, copies, leftDots = Math.round(Number($('#left').value) * this.DPMM)) {
@@ -268,6 +280,61 @@ const X3 = {
 
 const PRINTERS = { b1: B1, x3: X3 };
 const printer = () => PRINTERS[$('#printer').value];
+
+/* ================= staying connected =================
+   Browsers make you pick a Bluetooth printer from their list each time the page is opened.
+   After that, the page keeps hold of the printer it was given and reconnects to it on its own
+   when the link drops (printer gone idle, phone screen locked, app switched), and again just
+   before each print. No list appears for any of that. */
+async function knownDevices(re) {
+  try { if (navigator.bluetooth.getDevices) return (await navigator.bluetooth.getDevices()).find((d) => re.test(d.name || '')) || null; } catch (e) { /* not supported */ }
+  return null;
+}
+const Link = {
+  off: new Set(), timers: new Map(), opening: new Map(), WAITS: [1000, 2000, 4000, 8000, 15000],
+  open(pr) {
+    if (!this.opening.has(pr)) {
+      this.opening.set(pr, pr.open().finally(() => { this.opening.delete(pr); setConnected(); }));
+      setConnected();
+    }
+    return this.opening.get(pr);
+  },
+  async ensure(pr) {
+    if (pr.connected()) return;
+    if (!pr.dev) throw new Error('Press Connect and choose the printer first.');
+    log(`Reconnecting to ${pr.name}…`);
+    try { await this.open(pr); }
+    catch (e) { await new Promise((r) => setTimeout(r, 1500)); await this.open(pr); }   // one more go: the first link after sleep often fails
+    log(`${pr.name}: back online`);
+  },
+  dropped(pr) {
+    setConnected();
+    if (this.off.has(pr) || !pr.dev) return;
+    this.retry(pr, 0);
+  },
+  retry(pr, n) {
+    clearTimeout(this.timers.get(pr));
+    if (document.hidden) return;                        // tried again when the page is back in view
+    this.timers.set(pr, setTimeout(async () => {
+      if (pr.connected() || this.off.has(pr) || document.hidden) return;
+      try { await this.open(pr); log(`${pr.name}: reconnected`); }
+      catch (e) {
+        if (n + 1 < this.WAITS.length) this.retry(pr, n + 1);
+        else log(`${pr.name} is out of reach. It will try again when you print, or press Connect.`);
+      }
+    }, this.WAITS[n]));
+  },
+  state(pr) {
+    if (pr.connected()) return 'connected';
+    if (this.opening.has(pr)) return 'reconnecting…';
+    if (pr.dev && !this.off.has(pr)) return 'reconnects when you print';
+    return 'not connected';
+  },
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  for (const pr of Object.values(PRINTERS)) if (pr.dev && !pr.connected() && !Link.off.has(pr)) Link.retry(pr, 0);
+});
 
 /* ================= list ================= */
 function filtered() {
@@ -305,28 +372,37 @@ function showPrinter() {
 }
 function setConnected() {
   // the status line always shows both printers; the buttons follow the printer chosen in the box
-  $('#status').textContent = Object.values(PRINTERS).map((pr) => `${pr.name}: ${pr.connected() ? 'connected' : 'not connected'}`).join(' · ');
-  const on = printer().connected();
-  $('#connect').disabled = on; $('#disconnect').disabled = !on;
+  $('#status').textContent = Object.values(PRINTERS).map((pr) => `${pr.name}: ${Link.state(pr)}`).join(' · ');
+  const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr));
+  $('#connect').disabled = pr.connected() || Link.opening.has(pr); $('#disconnect').disabled = !on;
+  $('#change').hidden = !pr.dev;
   $('#printOne').disabled = !on; $('#calib').disabled = !on; updateCount();
 }
 function lockUI(busy) {
-  const on = printer().connected();
+  const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr));
   $('#printOne').disabled = busy || !on; $('#calib').disabled = busy || !on; $('#printer').disabled = busy;
   $('#printTicked').disabled = busy || !on || ticked.size === 0; $('#stop').disabled = !busy;
 }
 $('#printer').onchange = () => showPrinter();   // both printers can stay connected at once
 $('#connect').onclick = async () => {
   if (!navigator.bluetooth) { alert('Bluetooth is not available in this browser. Open this page in Google Chrome.'); return; }
-  try { await printer().connect(); } catch (e) { log('Connect failed: ' + e); alert(e); }
+  const pr = printer(); Link.off.delete(pr);
+  try { await pr.pick(false); await Link.open(pr); } catch (e) { log('Connect failed: ' + e); if (!/cancel/i.test(String(e))) alert(e); }
+  setConnected();
 };
-$('#disconnect').onclick = () => { printer().disconnect(); setConnected(false); };
+$('#change').onclick = async () => {
+  if (!navigator.bluetooth) return;
+  const pr = printer(); Link.off.add(pr); clearTimeout(Link.timers.get(pr));
+  try { pr.disconnect(); await pr.pick(true); Link.off.delete(pr); await Link.open(pr); } catch (e) { log('Connect failed: ' + e); if (!/cancel/i.test(String(e))) alert(e); }
+  setConnected();
+};
+$('#disconnect').onclick = () => { const pr = printer(); Link.off.add(pr); clearTimeout(Link.timers.get(pr)); pr.disconnect(); setConnected(); };
 const copies = () => Math.max(1, Number($('#qty').value) || 1);
 $('#printOne').onclick = async () => {
   if (!current && !isCustom() && !isBespoke()) return;
   if (isBespoke() && !bespokePerson().name) { alert('Type a name first.'); return; }
   lockUI(true);
-  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await printer().print(drawCurrent(), copies()); log('Done'); }
+  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await Link.ensure(printer()); await printer().print(drawCurrent(), copies()); log('Done'); }
   catch (e) { log('Print failed: ' + e); alert(e); }
   lockUI(false);
 };
@@ -337,7 +413,7 @@ $('#printTicked').onclick = async () => {
   for (let i = 0; i < list.length; i++) {
     if (stopFlag) { log('Stopped'); break; }
     const p = list[i]; current = p; drawLabel(p); renderList(); log(`(${i + 1}/${list.length}) ${p.name}`);
-    try { await printer().print(drawLabel(p, off), copies()); }
+    try { await Link.ensure(printer()); await printer().print(drawLabel(p, off), copies()); }
     catch (e) { log('Print failed: ' + e); if (!confirm(`Printing ${p.name} failed:\n${e}\n\nCarry on with the rest?`)) break; }
   }
   log('Batch finished'); lockUI(false);
@@ -345,7 +421,7 @@ $('#printTicked').onclick = async () => {
 $('#stop').onclick = () => { stopFlag = true; log('Stopping after this label'); };
 $('#calib').onclick = async () => {
   lockUI(true);
-  try { log('Printing calibration ruler (0 = left edge of the print head)'); await X3.print(X3.rulerCanvas(), 1, 0); }
+  try { log('Printing calibration ruler (0 = left edge of the print head)'); await Link.ensure(X3); await X3.print(X3.rulerCanvas(), 1, 0); }
   catch (e) { log('Print failed: ' + e); alert(e); }
   lockUI(false);
 };
@@ -359,4 +435,4 @@ $('#selNone').onclick = () => { ticked.clear(); renderList(); };
 Promise.all(['24px IX', '24px IS', '24px IM'].map((f) => document.fonts.load(f))).then(() => document.fonts.ready).then(() => {
   renderList(); showPrinter(); window.labelsReady = true;
 });
-window.__labels = { B1, X3, drawLabel, drawCustom };   // for offline checks
+window.__labels = { B1, X3, Link, drawLabel, drawCustom };   // for offline checks

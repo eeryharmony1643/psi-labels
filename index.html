@@ -2,9 +2,23 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>PSI Labels</title>
+<script>
+/* Older iPads (iOS 12 to 15.3) have no <dialog> windows and no gaps between flex items. */
+(function(){var c=document.documentElement;
+if(!('showModal' in document.createElement('dialog')))c.className+=' nodlg';
+var d=document.createElement('div');d.style.cssText='display:flex;flex-direction:column;row-gap:1px;position:absolute';
+d.appendChild(document.createElement('div'));d.appendChild(document.createElement('div'));
+document.documentElement.appendChild(d);var ok=d.scrollHeight===1;d.parentNode.removeChild(d);if(!ok)c.className+=' nofg';})();
+</script>
 <style>
+.nodlg dialog{display:none;position:fixed;left:0;right:0;top:50%;margin:0 auto;z-index:50;transform:translateY(-50%);max-height:90vh;overflow:auto;background:#fff;color:var(--ink)}
+.nodlg dialog[open]{display:block}
+#dlgShade{position:fixed;left:0;top:0;right:0;bottom:0;z-index:49;background:rgba(0,0,0,.45)}
+.nofg header>*{margin-right:14px}.nofg .filters>*,.nofg .actions>*,.nofg .bar>*{margin:0 8px 8px 0}
+.nofg .pick>*{margin:0 12px 12px 0}.nofg #idleBar>*{margin-right:12px}
+
 @font-face{font-family:IX;src:url("fonts/Inter_24pt-ExtraBold.ttf")}
 @font-face{font-family:IS;src:url("fonts/Inter_24pt-SemiBold.ttf")}
 @font-face{font-family:IM;src:url("fonts/Inter_24pt-Medium.ttf")}
@@ -61,6 +75,86 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 #idleBar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:12px 20px 0;padding:10px 14px;background:#fff7d6;border-left:6px solid #F2CB12;font:14px IS}
 #idleBar[hidden]{display:none}#idleBar.low{background:#fde3e1;border-left-color:var(--red)}
 #idleText{flex:1;min-width:200px}
+button,select,summary,.row,label{touch-action:manipulation;-webkit-tap-highlight-color:rgba(0,0,0,.12)}
+button{transition:transform .06s,filter .06s;-webkit-user-select:none;user-select:none}
+.panel button:not(.primary),.dlg button:not(.primary){box-shadow:inset 0 0 0 1px #bbb}
+@media (hover:hover){button:not(:disabled):hover{filter:brightness(.93)}button.primary:not(:disabled):hover{filter:brightness(1.6)}}
+button:not(:disabled):active{filter:brightness(.78);transform:scale(.96)}
+button.primary:not(:disabled):active{filter:brightness(2.4)}
+.row:active{background:#f0c9c6}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #F2CB12;outline-offset:1px}
+.ptile:disabled{opacity:.6}
+button.working:disabled{opacity:1;cursor:progress}
+button.working::before{content:"";display:inline-block;width:12px;height:12px;margin-right:8px;vertical-align:-1px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.bar{display:contents}
+#now{display:none}
+/* iPad, iPhone and other touch screens, and narrow windows */
+@media (pointer:coarse),(max-width:600px){
+  body{padding-bottom:calc(140px + env(safe-area-inset-bottom));-webkit-text-size-adjust:100%}
+  button,select,input:not([type=checkbox]):not([type=range]){min-height:44px}
+  header select,input,select,textarea#customText{font-size:16px!important}
+  input[type=checkbox]{width:22px;height:22px;vertical-align:middle}
+  input[type=range]{min-height:44px}
+  header{padding:10px max(14px,env(safe-area-inset-right)) 10px max(14px,env(safe-area-inset-left));gap:8px}
+  header h1{min-width:0}
+  header #printer{display:none}
+  #status{flex:1 1 100%;order:9}
+  .pick{padding:10px max(12px,env(safe-area-inset-right)) 0 max(12px,env(safe-area-inset-left));gap:10px;flex-wrap:nowrap}
+  .ptile{min-width:0;max-width:none;grid-template-columns:72px minmax(0,1fr);grid-template-rows:auto;padding:6px 10px}
+  .ptile svg{grid-row:1;width:72px;height:50px}
+  .ptile .pname{align-self:center}
+  .ptile .pdesc{display:none}
+  main{padding:12px max(12px,env(safe-area-inset-right)) 12px max(12px,env(safe-area-inset-left));gap:12px;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr)}
+  .row{grid-template-columns:30px minmax(0,1fr) auto;min-height:48px}
+  #tracker .trow button{min-height:44px}
+  #list{max-height:56vh;-webkit-overflow-scrolling:touch}
+  canvas#label{max-height:220px}
+  .prev{padding:10px}
+  .grid>*{min-width:0}
+  .grid select,.grid input:not([type=checkbox]){width:100%}
+  .bar{position:fixed;left:0;right:0;bottom:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#fff;border-top:2px solid var(--ink);padding:8px max(12px,env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+  #now{display:block;flex:1 1 100%;font:14px IS;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bar button{flex:1 1 0;padding:9px 8px;white-space:nowrap}
+  .bar #stop{border:1px solid #bbb}
+  .bar #stop:disabled{display:none}
+  #log{height:80px}
+  #listBox .filters{align-items:center;margin-bottom:8px}
+  #listBox .filters input[type=search]{flex:1 1 100%}
+  #listBox .filters select{flex:1 1 0;min-width:0}
+  #listBox #selAll,#listBox #selNone{padding:9px 6px}
+  #count{margin:0 0 0 auto}
+  #idleBar{flex-wrap:nowrap;margin:10px 12px 0;padding:6px 10px;font-size:13px}
+  #idleText{min-width:0}
+  #extend{flex:0 1 auto;padding:6px 10px;font-size:13px}
+}
+@media (pointer:coarse) and (max-height:500px){
+  body{padding-bottom:calc(76px + env(safe-area-inset-bottom))}
+  header{flex-wrap:nowrap;padding-top:4px;padding-bottom:4px}
+  header h1{font-size:17px;flex:0 0 auto}
+  header button{white-space:nowrap;padding:9px 10px}
+  #status{order:0;flex:1 1 0;min-width:0;font-size:12px}
+  .pick{padding-top:6px}
+  .ptile{padding:0 8px}
+  .ptile svg{height:36px}
+  main{padding-top:6px}
+  .panel{padding:8px 12px}
+  .panel h2{display:none}
+  #list{max-height:60vh}
+  #now{flex:1 1 0;min-width:0}
+}
+@media (max-width:699px){
+  main{grid-template-columns:minmax(0,1fr)}
+  #list{max-height:38vh}
+}
+@media (max-width:600px){
+  .ptile{grid-template-columns:48px minmax(0,1fr);gap:2px 8px;padding:6px 8px}
+  .ptile svg{width:48px;height:36px}
+  .ptile .pname{font-size:14px;letter-spacing:0}
+  header button{flex:1 1 auto;padding:9px 10px}
+  header h1{flex:1 1 100%}
+  #extend{flex:0 0 38%}
+}
 </style>
 </head>
 <body>
@@ -173,9 +267,10 @@ Executive Board EB-168</textarea>
       <input id="qty" type="number" min="1" max="20" value="1">
     </div>
     <div class="actions">
+      <div class="bar"><span id="now"></span>
       <button class="primary" id="printOne" disabled>Print this label</button>
       <button class="primary" id="printTicked" disabled>Print ticked labels</button>
-      <button id="stop" disabled>Stop after current label</button>
+      <button id="stop" disabled>Stop after current label</button></div>
       <button class="x3" id="calib" disabled>Print calibration ruler</button>
     </div>
     <div class="note" id="howto"></div>

@@ -2,11 +2,26 @@
    NIIMBOT B1: niimbluelib 0.49.1 (vendored, checked against the npm package).
    ORGBRO X3: YK/YZW frames over BLE (service ff00, write ff02, notify ff01), per the open-source
    reverse engineering in a-gians/Open-Orgbro and Nr44suessauer/ThermalPrinterX3. */
+/* Stand-in for <dialog> windows on older iPads (Safari before 15.4, e.g. iOS 12 in Bluefy). */
+if (!('showModal' in document.createElement('dialog'))) {
+  const shade = () => { let x = document.getElementById('dlgShade'); if (!x) { x = document.createElement('div'); x.id = 'dlgShade'; document.body.appendChild(x); } return x; };
+  const sync = () => { const any = document.querySelector('dialog[open]'); const x = shade(); x.hidden = !any; };
+  document.querySelectorAll('dialog').forEach((d) => {
+    Object.defineProperty(d, 'open', { get() { return d.hasAttribute('open'); }, set(v) { if (v) d.setAttribute('open', ''); else d.removeAttribute('open'); }, configurable: true });
+    d.showModal = d.show = () => { d.setAttribute('open', ''); sync(); };
+    d.close = () => { d.removeAttribute('open'); sync(); d.dispatchEvent(new Event('close')); };
+  });
+  sync();
+}
 let D = (window.DELEGATES || []).map((p, i) => ({ ...p, id: i }));
 const $ = (s) => document.querySelector(s);
+const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const BROWSER = IOS ? 'the Bluefy app' : 'Google Chrome';
 const ticked = new Set();
 let current = D[0] || null, stopFlag = false;
-const log = (t) => { const el = $('#log'); el.textContent += t + '\n'; el.scrollTop = el.scrollHeight; };
+let busy = '', busyText = '';                            // the print button whose job is running, and what it says
+const logLines = [];
+const log = (t) => { const el = $('#log'); logLines.push(t); if (logLines.length > 200) logLines.shift(); el.textContent = logLines.join('\n') + '\n'; el.scrollTop = el.scrollHeight; };
 const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, '0')).join('');
 
 /* ================= the label: name, union, country (black only) ================= */
@@ -160,12 +175,31 @@ function bespokePerson() {
   // a delegate typed in by staff: the same layout, sizes, blacks and greys as a delegate label
   return { name: $('#bName').value.trim(), org: $('#bUnion').value.trim(), line3: $('#bCountry').value.trim().toUpperCase(), lead: false };
 }
-const drawCurrent = (canvas) => (isCustom() ? drawCustom(canvas) : isBespoke() ? drawLabel(bespokePerson(), canvas) : drawLabel(current, canvas));
+// the line above the print buttons on touch screens: what will print, and on which printer
+function showNow() {
+  const what = isCustom() ? 'Your own text' : isBespoke() ? (bespokePerson().name || 'New delegate') : current ? current.name : 'Nobody chosen';
+  $('#now').textContent = `${what} · ${printer().name}`;
+}
+const drawCurrent = (canvas) => (showNow(), isCustom() ? drawCustom(canvas) : isBespoke() ? drawLabel(bespokePerson(), canvas) : drawLabel(current, canvas));
+
+/* Chrome's printer list: show only the label printers. If the printer is missing (it advertises under
+   another name), offer the full list of Bluetooth devices instead. */
+let showAllNext = false;
+async function chooser(filters, optionalServices) {
+  if (showAllNext) { showAllNext = false; return navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices }); }
+  try { return await navigator.bluetooth.requestDevice({ filters, optionalServices }); }
+  catch (e) {
+    if (!e || e.name !== 'NotFoundError') throw e;
+    if (!confirm('Printer not in the list?\n\nPress OK to see every Bluetooth device nearby instead.')) throw e;
+    try { return await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices }); }
+    catch (e2) { if (e2 && e2.name === 'SecurityError') { showAllNext = true; alert('Press Connect again to see every Bluetooth device.'); throw new DOMException('User cancelled', 'NotFoundError'); } throw e2; }
+  }
+}
 
 /* ================= NIIMBOT B1 ================= */
 const B1 = {
   name: 'NIIMBOT B1', client: null,
-  howto: 'Switch the B1 on, press Connect and pick the printer from Chrome’s list.',
+  howto: 'Switch the B1 on, press Connect and pick the printer from the list.',
   geometry() { const [w, h] = $('#size').value.split('x').map(Number); return { w: w * 8, h: h * 8, dpmm: 8, padX: 2, padY: 2, cutBox: 0 }; },
   dev: null, SERVICE: 'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
   connected() { return !!this.client && this.client.isConnected(); },
@@ -174,7 +208,7 @@ const B1 = {
     // the printer chosen once from the browser's list is kept for as long as the page stays open
     if (this.dev && !fresh) return this.dev;
     if (!fresh) { const k = await knownDevices(/^B1/i); if (k) return (this.dev = k); }
-    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'B1' }, { namePrefix: 'B' }, { services: [this.SERVICE] }], optionalServices: [this.SERVICE] });
+    this.dev = await chooser([{ namePrefix: 'B1' }, { services: [this.SERVICE] }], [this.SERVICE]);
     return this.dev;
   },
   async open() {
@@ -201,7 +235,7 @@ const B1 = {
 const X3 = {
   name: 'ORGBRO X3', dev: null, wr: null, seq: 0, lastReply: null,
   DOTS: 864, BPR: 108, ROWS: 4, DPMM: 300 / 25.4, CHUNK: 180, SPEED: 0x78,
-  howto: 'Close the Snap & Tag app first, switch the X3 on, press Connect and pick “X3” from Chrome’s list. Print the calibration ruler once to set the left margin and print width for your 80 mm roll.',
+  howto: 'Close the Snap & Tag app first, switch the X3 on, press Connect and pick “X3” from the list. Print the calibration ruler once to set the left margin and print width for your 80 mm roll.',
   geometry() { return { w: Math.round(Number($('#width').value) * this.DPMM), h: Math.round(Number($('#height').value) * this.DPMM), dpmm: this.DPMM, padX: 4, padY: 3.5, staffBig: true, cutBox: $('#cutbox').checked ? 2 : 0 }; },   // 2-dot (0.17 mm) cutting line, text kept 4 mm / 3.5 mm inside it
   connected() { return !!this.wr && !!this.dev && this.dev.gatt.connected; },
   greyMode() { return $('#x3grey').value; },
@@ -238,7 +272,7 @@ const X3 = {
   async pick(fresh) {
     if (this.dev && !fresh) return this.dev;
     const k = fresh ? null : await knownDevices(/^X3/i);
-    const dev = k || await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [0xff00] });
+    const dev = k || await chooser([{ namePrefix: 'X3' }, { namePrefix: 'ORGBRO' }, { services: [0xff00] }], [0xff00]);
     if (dev !== this.dev) dev.addEventListener('gattserverdisconnected', () => { if (dev !== this.dev) return; this.wr = null; log(this.name + ': connection dropped'); Link.dropped(this); });
     return (this.dev = dev);
   },
@@ -289,22 +323,37 @@ async function knownDevices(re) {
   return null;
 }
 const Link = {
-  off: new Set(), timers: new Map(), opening: new Map(), WAITS: [1000, 2000, 4000, 8000, 15000],
+  off: new Set(), lost: new Set(), timers: new Map(), opening: new Map(), WAITS: [1000, 2000, 4000, 8000, 15000],
   open(pr) {
     if (!this.opening.has(pr)) {
       Idle.released.delete(pr);
-      this.opening.set(pr, pr.open().then(() => Idle.touch(pr)).finally(() => { this.opening.delete(pr); setConnected(); }));
+      this.opening.set(pr, pr.open().then(() => { this.lost.delete(pr); Idle.touch(pr); }, (e) => { if (this.gone(e)) this.lost.add(pr); throw e; }).finally(() => { this.opening.delete(pr); setConnected(); }));
       setConnected();
     }
     return this.opening.get(pr);
+  },
+  // Chrome forgets a printer it has not heard from for about 3 minutes. Trying the old link again can never
+  // work then: only the browser's list searches for the printer, and it opens only just after a tap or click.
+  gone: (e) => /no longer in range/i.test(String(e)),
+  async find(pr) {
+    try { await pr.pick(true); }
+    catch (e) {
+      if (e && e.name === 'SecurityError') throw new Error(`The browser has lost the ${pr.name}. Switch it on, press Connect and choose it from the list.`);
+      throw e;
+    }
+    await this.open(pr);
+  },
+  async connect(pr) {
+    if (this.lost.has(pr)) return this.find(pr);
+    try { await this.open(pr); } catch (e) { if (!this.gone(e)) throw e; await this.find(pr); }
   },
   async ensure(pr) {
     Idle.touch(pr);
     if (pr.connected()) return;
     if (!pr.dev) throw new Error('Press Connect and choose the printer first.');
     log(`Reconnecting to ${pr.name}…`);
-    try { await this.open(pr); }
-    catch (e) { await new Promise((r) => setTimeout(r, 1500)); await this.open(pr); }   // one more go: the first link after sleep often fails
+    try { await this.connect(pr); }
+    catch (e) { if (this.lost.has(pr)) throw e; await new Promise((r) => setTimeout(r, 1500)); await this.open(pr); }   // one more go: the first link after sleep often fails
     log(`${pr.name}: back online`);
   },
   dropped(pr) {
@@ -327,6 +376,7 @@ const Link = {
   state(pr) {
     if (pr.connected()) return 'connected';
     if (this.opening.has(pr)) return 'reconnecting…';
+    if (pr.dev && this.lost.has(pr) && !this.off.has(pr)) return 'switch it on, then press Connect';
     if (pr.dev && Idle.released.has(pr)) return 'let go after 10 idle minutes, reconnects when you print';
     if (pr.dev && !this.off.has(pr)) return 'reconnects when you print';
     return 'not connected';
@@ -346,6 +396,7 @@ function renderList() {
   $('#list').innerHTML = '';
   for (const p of filtered()) {
     const r = document.createElement('div');
+    r.dataset.id = p.id;
     r.className = 'row' + (current && current.id === p.id ? ' sel' : '');
     r.innerHTML = `<input type="checkbox" ${ticked.has(p.id) ? 'checked' : ''}><div><div class="nm"></div><div class="sub"></div></div><span class="tag ${p.event}">${p.event}</span>`;
     r.querySelector('.nm').textContent = p.name;
@@ -353,15 +404,22 @@ function renderList() {
     const tsx = Track.state(p); if (tsx) { const m = document.createElement('span'); m.className = 'st'; m.textContent = tsx === 'done' ? '✓ on badge' : 'printed, not on badge'; r.querySelector('.nm').appendChild(m); }
     const cb = r.querySelector('input');
     cb.onclick = (e) => { e.stopPropagation(); cb.checked ? ticked.add(p.id) : ticked.delete(p.id); updateCount(); };
-    r.onclick = () => { current = p; renderList(); if (isCustom() || isBespoke()) { $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; } drawLabel(p); };
+    r.onclick = () => { current = p; markRows(); if (isCustom() || isBespoke()) { $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; } drawCurrent(); };
     $('#list').appendChild(r);
+  }
+  updateCount();
+}
+function markRows() {
+  for (const r of $('#list').children) {
+    const id = Number(r.dataset.id); r.classList.toggle('sel', !!current && current.id === id);
+    r.querySelector('input').checked = ticked.has(id);
   }
   updateCount();
 }
 function updateCount() {
   $('#count').textContent = `${filtered().length} shown · ${ticked.size} ticked`;
   const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr));
-  $('#printTicked').disabled = !on || ticked.size === 0 || isCustom() || isBespoke();
+  $('#printTicked').disabled = !!busy || !on || ticked.size === 0 || isCustom() || isBespoke();
 }
 
 /* ================= controls ================= */
@@ -369,28 +427,36 @@ function showPrinter() {
   const k = $('#printer').value;
   document.querySelectorAll('.b1').forEach((el) => { el.hidden = k !== 'b1'; });
   document.querySelectorAll('.x3').forEach((el) => { el.hidden = k !== 'x3'; });
-  $('#howto').textContent = 'Uses Bluetooth in Google Chrome. ' + printer().howto;
+  $('#howto').textContent = `Uses Bluetooth in ${BROWSER}. ` + printer().howto;
   setConnected();
   drawCurrent();
 }
+const done = new Map();
+function say(sel, text, working) {
+  const b = $(sel); if (!b.dataset.text) b.dataset.text = b.textContent;
+  const t = text || b.dataset.text; if (b.textContent !== t) b.textContent = t;
+  b.classList.toggle('working', !!working); b.setAttribute('aria-busy', String(!!working));
+}
+function flash(sel, text) { done.set(sel, text); setConnected(); setTimeout(() => { done.delete(sel); setConnected(); }, 2000); }
 function setConnected() {
   // the status line always shows both printers; the buttons follow the printer chosen in the box
   $('#status').textContent = Object.values(PRINTERS).map((pr) => `${pr.name}: ${Link.state(pr)}`).join(' · ');
-  const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr));
-  $('#connect').disabled = pr.connected() || Link.opening.has(pr); $('#disconnect').disabled = !on;
-  $('#change').hidden = !pr.dev;
-  $('#printOne').disabled = !on; $('#calib').disabled = !on; updateCount();
+  const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr)), opening = Link.opening.has(pr);
+  $('#connect').disabled = !!busy || pr.connected() || opening; $('#disconnect').disabled = !!busy || !on;
+  say('#connect', opening ? 'Connecting…' : pr.connected() ? 'Connected' : '', opening);
+  $('#change').hidden = !pr.dev; $('#change').disabled = !!busy || opening;
+  $('#printer').disabled = !!busy; document.querySelectorAll('.ptile').forEach((t) => { t.disabled = !!busy; });
+  $('#printOne').disabled = !!busy || !on; $('#calib').disabled = !!busy || !on;
+  for (const s of ['#printOne', '#printTicked', '#calib']) say(s, busy === s ? (opening ? 'Connecting…' : busyText || 'Printing…') : done.get(s), busy === s);
+  $('#stop').disabled = busy !== '#printTicked' || stopFlag; say('#stop', busy === '#printTicked' && stopFlag ? 'Stopping…' : '');
+  updateCount();
 }
-function lockUI(busy) {
-  const pr = printer(), on = pr.connected() || (!!pr.dev && !Link.off.has(pr));
-  $('#printOne').disabled = busy || !on; $('#calib').disabled = busy || !on; $('#printer').disabled = busy;
-  $('#printTicked').disabled = busy || !on || ticked.size === 0; $('#stop').disabled = !busy;
-}
+function lockUI(button, text) { busy = button || ''; busyText = text || ''; setConnected(); }   // no button: the job is over
 $('#printer').onchange = () => { showPrinter(); showPick(); };   // both printers can stay connected at once
 $('#connect').onclick = async () => {
-  if (!navigator.bluetooth) { alert('Bluetooth is not available in this browser. Open this page in Google Chrome.'); return; }
+  if (!navigator.bluetooth) { alert('Bluetooth is not available in this browser. Open this page in ' + BROWSER + '.'); return; }
   const pr = printer(); Link.off.delete(pr);
-  try { await pr.pick(false); await Link.open(pr); } catch (e) { log('Connect failed: ' + e); if (!/cancel/i.test(String(e))) alert(e); }
+  try { if (!pr.dev) await pr.pick(false); await Link.connect(pr); } catch (e) { log('Connect failed: ' + e); if (!/cancel/i.test(String(e))) alert(e); }
   setConnected();
 };
 $('#change').onclick = async () => {
@@ -404,37 +470,40 @@ const copies = () => Math.max(1, Number($('#qty').value) || 1);
 $('#printOne').onclick = async () => {
   if (!current && !isCustom() && !isBespoke()) return;
   if (isBespoke() && !bespokePerson().name) { alert('Type a name first.'); return; }
-  lockUI(true);
-  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await Link.ensure(printer()); await printer().print(drawCurrent(), copies()); log('Done'); if (!isCustom() && !isBespoke() && current) askApplied([current]); }
+  if (busy) return;
+  lockUI('#printOne'); let sent = false;
+  try { log(isCustom() ? `Printing your text on ${printer().name}` : isBespoke() ? `Printing ${bespokePerson().name} on ${printer().name}` : `Printing ${current.name} on ${printer().name}`); await Link.ensure(printer()); await printer().print(drawCurrent(), copies()); log('Done'); sent = true; if (!isCustom() && !isBespoke() && current) askApplied([current]); }
   catch (e) { log('Print failed: ' + e); alert(e); }
-  lockUI(false);
+  lockUI(); if (sent) flash('#printOne', 'Sent to printer');
 };
 $('#printTicked').onclick = async () => {
+  if (busy) return;
   const list = D.filter((p) => ticked.has(p.id));
   if (!list.length || !confirm(`Print ${list.length} label(s) on the ${printer().name}, ${copies()} copy each?`)) return;
-  stopFlag = false; lockUI(true); const off = document.createElement('canvas'); const printedNow = [];
+  stopFlag = false; lockUI('#printTicked'); const off = document.createElement('canvas'); const printedNow = [];
   for (let i = 0; i < list.length; i++) {
     if (stopFlag) { log('Stopped'); break; }
-    const p = list[i]; current = p; drawLabel(p); renderList(); log(`(${i + 1}/${list.length}) ${p.name}`);
+    const p = list[i]; current = p; drawLabel(p); showNow(); markRows(); lockUI('#printTicked', `Printing ${i + 1} of ${list.length}…`); log(`(${i + 1}/${list.length}) ${p.name}`);
     try { await Link.ensure(printer()); await printer().print(drawLabel(p, off), copies()); printedNow.push(p); }
     catch (e) { log('Print failed: ' + e); if (!confirm(`Printing ${p.name} failed:\n${e}\n\nCarry on with the rest?`)) break; }
   }
-  log('Batch finished'); lockUI(false); if (printedNow.length) askApplied(printedNow);
+  log('Batch finished'); lockUI(); if (printedNow.length) askApplied(printedNow);
 };
-$('#stop').onclick = () => { stopFlag = true; log('Stopping after this label'); };
+$('#stop').onclick = () => { stopFlag = true; setConnected(); log('Stopping after this label'); };
 $('#calib').onclick = async () => {
-  lockUI(true);
+  if (busy) return;
+  lockUI('#calib');
   try { log('Printing calibration ruler (0 = left edge of the print head)'); await Link.ensure(X3); await X3.print(X3.rulerCanvas(), 1, 0); }
   catch (e) { log('Print failed: ' + e); alert(e); }
-  lockUI(false);
+  lockUI();
 };
 for (const id of ['#q', '#fEvent', '#fKind']) $(id).addEventListener('input', renderList);
 for (const id of ['#size', '#height', '#width', '#b1grey', '#x3grey', '#customText', '#customBold', '#customAlign', '#customScale', '#cutbox']) $(id).addEventListener('input', () => drawCurrent());
 $('#customScale').addEventListener('input', () => { $('#customScaleOut').textContent = $('#customScale').value + ' %'; });
 $('#mode').addEventListener('input', () => { $('#customBox').hidden = !isCustom(); $('#bespokeBox').hidden = !isBespoke(); drawCurrent(); updateCount(); });
 for (const id of ['#bName', '#bUnion', '#bCountry']) $(id).addEventListener('input', () => drawCurrent());
-$('#selAll').onclick = () => { filtered().forEach((p) => ticked.add(p.id)); renderList(); };
-$('#selNone').onclick = () => { ticked.clear(); renderList(); };
+$('#selAll').onclick = () => { filtered().forEach((p) => ticked.add(p.id)); markRows(); };
+$('#selNone').onclick = () => { ticked.clear(); markRows(); };
 Promise.all(['24px IX', '24px IS', '24px IM'].map((f) => document.fonts.load(f))).then(() => document.fonts.ready).then(() => {
   renderList(); showPrinter(); window.labelsReady = true;
 });
@@ -536,7 +605,7 @@ function trackerRow(p, which) {
   const s = document.createElement('div'); s.className = 'sub'; s.textContent = [p.org, country(p) || (p.org === 'Public Services International' ? p.line3 : '')].filter(Boolean).join(' · '); left.appendChild(s);
   r.appendChild(left);
   const b = document.createElement('button');
-  if (which === 'need') { b.textContent = 'Show label'; b.onclick = () => { $('#tracker').close(); current = p; $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; renderList(); drawLabel(p); }; }
+  if (which === 'need') { b.textContent = 'Show label'; b.onclick = () => { $('#tracker').close(); current = p; $('#mode').value = 'delegate'; $('#customBox').hidden = true; $('#bespokeBox').hidden = true; renderList(); drawCurrent(); }; }
   else if (which === 'printed') { b.className = 'primary'; b.textContent = 'Label applied'; b.onclick = () => { Track.set(p, 'done'); clearTimeout(reminders.get(Track.key(p))); renderTracker(); renderList(); }; }
   else { b.textContent = 'Undo'; b.onclick = () => { Track.set(p, 'printed'); renderTracker(); renderList(); }; }
   r.appendChild(b); return r;
@@ -588,3 +657,4 @@ setInterval(tickIdle, 1000);
 function showPick() { document.querySelectorAll('.ptile').forEach((t) => t.classList.toggle('on', t.dataset.p === $('#printer').value)); }
 document.querySelectorAll('.ptile').forEach((t) => { t.onclick = () => { $('#printer').value = t.dataset.p; showPrinter(); showPick(); }; });
 showPick();
+document.addEventListener('touchstart', () => {}, { passive: true });   // lets iPhone and iPad show the pressed look
